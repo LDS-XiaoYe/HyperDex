@@ -17,6 +17,7 @@
 #ifndef STATE
 #define STATE "/data/adb/odex_index"
 #define SYSTEM "/data/system"
+#define CONFIG "/data/adb/lspd/config"
 #define APP "/system/bin/app_process"
 #define LOGCAT "/system/bin/logcat"
 #endif
@@ -27,14 +28,14 @@ static pid_t logger;
 static volatile sig_atomic_t stopping;
 static void stop(int sig) { (void)sig; stopping=1; }
 
-static int worker(const char *failure, int recover) {
+static int worker(const char *failure, const char *mode) {
     pid_t child=fork();
     if (child<0) { perror("fork"); return 0; }
     if (!child) {
         if (failure)
             execl(APP, APP, "/system/bin", "HyperDex", "failure", module, since, failure, (char *)NULL);
         else
-            execl(APP, APP, "/system/bin", "HyperDex", "scan", module, recover?"recover":"", (char *)NULL);
+            execl(APP, APP, "/system/bin", "HyperDex", "scan", module, mode, (char *)NULL);
         perror(APP);
         _exit(127);
     }
@@ -103,7 +104,9 @@ static int watches(int old, int *pending) {
     return fd;
 }
 
-static int events(int fd,int control,int *recover) {
+enum { FULL_SCAN=1, SCOPE_CHANGE=2 };
+
+static int events(int fd,int control,int config,int *recover) {
     _Alignas(struct inotify_event) char buf[8192];
     ssize_t count=read(fd,buf,sizeof buf);
     int scan=0;
@@ -112,19 +115,22 @@ static int events(int fd,int control,int *recover) {
         i+=sizeof *e+e->len;
         if (!e->len) { scan=1; continue; }
         const char *name=e->name;
-        if (e->wd==control) {
-            if (!strcmp(name,"request")) {
-                char cmd[16];
-                FILE *f=fopen(STATE "/request","r");
-                if (f) {
-                    if (fgets(cmd,sizeof cmd,f) && !strcmp(cmd,"stop\n")) stopping=1;
-                    fclose(f);
-                }
-            } else if (strcmp(name,"packages.txt")) continue;
+        if (e->wd==config) {
+            if (!strcmp(name,"modules_config.db") || !strcmp(name,"modules_config.db-wal"))
+                scan|=SCOPE_CHANGE;
+            continue;
+        } else if (e->wd==control) {
+            if (strcmp(name,"request")) continue;
+            char cmd[16];
+            FILE *f=fopen(STATE "/request","r");
+            if (f) {
+                if (fgets(cmd,sizeof cmd,f) && !strcmp(cmd,"stop\n")) stopping=1;
+                fclose(f);
+            }
             *recover=1;
         } else if (strcmp(name,"packages.list") && strcmp(name,"oat") && strcmp(name,"arm64")
                    && strcmp(name,"base.odex") && strcmp(name,"base.vdex")) continue;
-        scan=1;
+        scan|=FULL_SCAN;
     }
     return scan;
 }
@@ -150,6 +156,9 @@ int main(int argc,char **argv) {
     int control=inotify_add_watch(base,STATE,IN_CLOSE_WRITE|IN_MOVED_TO);
     if (control<0) { perror(STATE); return 1; }
     if (inotify_add_watch(base,SYSTEM,changes)<0) perror(SYSTEM);
+    // Watch actual writes, not SQLite read connections closing or dex2oat index updates.
+    int config=inotify_add_watch(base,CONFIG,IN_MODIFY|IN_MOVED_TO|IN_MOVED_FROM|IN_DELETE);
+    if (config<0) perror(CONFIG);
     struct pollfd p[]={{base,POLLIN,0},{-1,POLLIN,0},{listen_crashes(),POLLIN,0}};
     char line[8192],buf[4096];
     size_t used=0;
@@ -165,9 +174,14 @@ int main(int argc,char **argv) {
             if (errno==EINTR) continue;
             perror("poll"); break;
         }
-        if (p[0].revents && events(base,control,&recover)) { pending=1; recheck=0; deadline=millis()+250; }
+        int changeset=p[0].revents ? events(base,control,config,&recover) : 0;
         if (stopping) break;
-        if (p[1].revents && events(p[1].fd,-1,&recover)) { pending=1; recheck=0; deadline=millis()+250; }
+        if (p[1].revents) changeset|=events(p[1].fd,-1,-1,&recover);
+        if (changeset) {
+            if (!pending || (changeset & FULL_SCAN)) deadline=millis()+250;
+            pending|=changeset;
+            recheck=0;
+        }
         if (p[2].revents) {
             ssize_t n=read(p[2].fd,buf,sizeof buf);
             if (!n || (n<0 && errno!=EINTR)) {
@@ -183,18 +197,18 @@ int main(int argc,char **argv) {
                 if (used<sizeof line) {
                     line[used]=0;
                     // Only prefilter literals required by ArtFailure.FAILURE.
-                    // Java still verifies the full record, timestamp and allowlist.
+                    // Java still verifies the full record, timestamp and current scope.
                     if (strstr(line,"Failed to execute (/proc/self/fd/") &&
                         strstr(line,"--compiler-filter=speed-profile ") &&
                         strstr(line,"/oat/arm64/base.odex ") && strstr(line,"Permission denied")) {
-                        if (worker(line,0)) p[1].fd=watches(p[1].fd,&pending);
+                        if (worker(line,NULL)) p[1].fd=watches(p[1].fd,&pending);
                     }
                 }
                 used=0;
             }
         }
         if (recover || (pending && millis()>=deadline)) {
-            int ok=worker(NULL,recover);
+            int ok=worker(NULL,recover?"recover":pending==SCOPE_CHANGE?"scope":"");
             pending=recover=0;
             // Bound retries if the two runtimes report different timestamp precision.
             if (ok) p[1].fd=watches(p[1].fd,recheck?NULL:&pending);

@@ -1,6 +1,6 @@
 id=odex_index
 name=HyperDex
-version=1.2.1
-versionCode=4
+version=1.3.0
+versionCode=5
 author=LDS_XIAOYE
-description=按包名维护 LSPosed 的主包编译索引。操作按钮可重新检查，名单应用遇到 LSPosed 包装器权限错误时尝试修复。
+description=自动检测 LSPosed 作用域内的应用，维护 ARM64 主包编译索引，遇到特定编译包装器权限错误时尝试重新编译。

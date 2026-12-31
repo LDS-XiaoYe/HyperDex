@@ -136,17 +136,47 @@ public final class HyperDex {
         log(pkg+" checked "+mtime);
     }
 
-    void refresh() throws IOException {
+    static final String CONFIG="/data/adb/lspd/config/modules_config.db";
+    static final String BY_ID="SELECT DISTINCT s.app_pkg_name FROM scope s JOIN modules m ON m.mid=s.mid WHERE s.user_id=0 AND m.enabled=1";
+    static final String BY_NAME="SELECT DISTINCT s.app_pkg_name FROM scope s JOIN modules_state m ON m.module_pkg_name=s.module_pkg_name AND m.user_id=s.user_id WHERE s.user_id=0 AND m.enabled=1";
+    static final java.util.regex.Pattern PACKAGE=java.util.regex.Pattern.compile(
+        "[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+");
+
+    static Set<String> scopedPackages() {
+        Set<String> result=new LinkedHashSet<>();
+        // Never let Android's default corruption handler delete another service's database.
+        try (SQLiteDatabase db=SQLiteDatabase.openDatabase(CONFIG,null,SQLiteDatabase.OPEN_READONLY,
+                ignored -> log("LSPosed scope database corrupt"));
+             Cursor schema=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='modules_state'",null);
+             Cursor rows=db.rawQuery(schema.moveToFirst()?BY_NAME:BY_ID,null)) {
+            while (rows.moveToNext()) {
+                String pkg=rows.getString(0);
+                if (pkg!=null && PACKAGE.matcher(pkg).matches()) result.add(pkg);
+            }
+        } catch (android.database.SQLException e) {
+            log("scope unavailable, skipping: "+e);
+            return Collections.emptySet();
+        }
+        return result;
+    }
+
+    void refresh(boolean scopeOnly) throws IOException {
+        Set<String> packages=scopedPackages();
+        // This snapshot only suppresses redundant scans. Never authorize a repair from it.
+        Path snapshot=ROOT.resolve("last-packages");
+        if (scopeOnly && Files.isRegularFile(snapshot) && Files.isRegularFile(ROOT.resolve("watches"))
+                && packages.equals(new HashSet<>(Files.readAllLines(snapshot)))) return;
         Path tmp=ROOT.resolve("watches.tmp");
         try (BufferedWriter watches=Files.newBufferedWriter(tmp)) {
-            for (String line: new LinkedHashSet<>(Files.readAllLines(ROOT.resolve("packages.txt")))) {
-                String pkg=line.trim();
-                if (!pkg.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")) continue;
+            log("checking "+packages.size()+" packages");
+            for (String pkg:packages) {
                 try { check(pkg,watches); }
                 catch (Exception e) { log(pkg+" "+e); }
             }
         }
         Files.move(tmp,ROOT.resolve("watches"),StandardCopyOption.ATOMIC_MOVE);
+        Files.write(tmp,packages);
+        Files.move(tmp,snapshot,StandardCopyOption.ATOMIC_MOVE);
     }
 
     final File repairScript;
@@ -173,7 +203,7 @@ public final class HyperDex {
     void onFailure(String line,long since) throws IOException {
         try {
             long now=System.currentTimeMillis()/1000;
-            ArtFailure event=ArtFailure.parse(line,Math.max(since,now-60),Files.readAllLines(ROOT.resolve("packages.txt")));
+            ArtFailure event=ArtFailure.parse(line,Math.max(since,now-60),scopedPackages());
             if (event==null) return;
             String pkg=event.pkg;
             log(pkg+" ART wrapper permission denied");
@@ -181,7 +211,7 @@ public final class HyperDex {
             log(pkg+" repair exit="+result);
             if (result!=0) return;
         } catch (Exception e) { log("repair failed: "+e); return; }
-        refresh();
+        refresh(false);
     }
 
     public static void main(String[] args) throws Exception {
@@ -194,12 +224,16 @@ public final class HyperDex {
             }
             return;
         }
+        if ("eligible".equals(args[0])) {
+            if (!scopedPackages().contains(args[1])) System.exit(1);
+            return;
+        }
         HyperDex worker=new HyperDex(args[1]);
         if ("failure".equals(args[0])) {
             worker.onFailure(args[3],Long.parseLong(args[2]));
         } else if ("scan".equals(args[0])) {
             if ("recover".equals(args[2])) worker.recover();
-            worker.refresh();
+            worker.refresh("scope".equals(args[2]));
         } else throw new IllegalArgumentException(args[0]);
     }
 }

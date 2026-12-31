@@ -42,7 +42,9 @@ pid=$(pidof artd)
 [ "$(readlink "/proc/$pid/fd/$fd")" = "$wrapper" ] || { echo "skip: precondition failed line $LINENO"; exit 3; }
 actual=$(pm path "$pkg" | head -1)
 [ "$actual" = "package:$apk" ] || { echo "skip: cannot confirm installed APK"; exit 3; }
-grep -Fxq "$pkg" "$state/packages.txt" || { echo "skip: precondition failed line $LINENO"; exit 3; }
+# Re-read the current scope after confirming the APK, before changing artd.
+CLASSPATH="${0%/*}/index.jar" /system/bin/app_process /system/bin HyperDex eligible "$pkg" ||
+    { echo "skip: package no longer eligible"; exit 3; }
 [ ! -f /data/adb/modules/odex_index/disable ] && [ ! -f /data/adb/modules/odex_index/remove ] || { echo "skip: precondition failed line $LINENO"; exit 3; }
 now=$(date +%s)
 last=$(cat "$state/$pkg.attempt" 2>/dev/null || echo 0)
