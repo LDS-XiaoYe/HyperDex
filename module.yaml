@@ -1,0 +1,7 @@
+schemaVersion: 1
+id: odex_index
+name: HyperDex
+summary: 为指定应用维护 LSPosed 主包编译索引，减少预编译产物被清理导致的启动变慢。
+description: README.md
+compatibility:
+  androidMinApi: 35
