@@ -1,8 +1,5 @@
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
-import android.os.FileObserver;
-import android.os.Handler;
-import android.os.Looper;
 import java.io.*;
 import java.nio.channels.FileLock;
 import java.nio.file.*;
@@ -13,30 +10,50 @@ public final class HyperDex {
     static final String DB = "/data/adb/lspd/config/dex2oat_service.db";
     static final String SELECT = "SELECT odex_path,odex_mtime FROM managed_odex WHERE pkg=? AND apk_path=?";
     static final String WRITE = "INSERT OR REPLACE INTO managed_odex(pkg,apk_path,odex_path,odex_mtime) VALUES(?,?,?,?)";
-    static final int CHANGED = FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE;
-    final List<FileObserver> observers = new ArrayList<>();
-    final Handler handler = new Handler(Looper.myLooper());
-    final Runnable scan = this::refresh;
-
     static void log(String message) {
         System.out.printf("%tT %s%n", new Date(), message);
     }
 
-    static String pm(String... args) throws Exception {
+    static Process pm(String... args) throws Exception {
         List<String> cmd = new ArrayList<>(Arrays.asList("/system/bin/timeout","15","/system/bin/pm"));
         Collections.addAll(cmd,args);
         ProcessBuilder proc = new ProcessBuilder(cmd).redirectErrorStream(true);
         proc.environment().remove("CLASSPATH");
-        Process p = proc.start();
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-            String line;
-            while ((line = in.readLine()) != null) {
-                if (out.length() < 32768) out.append(line.trim()).append('\n');
-            }
+        return proc.start();
+    }
+
+    // Drain unused output without allocating a String for every split APK or secondary dex.
+    static void drain(BufferedReader in) throws IOException {
+        while (in.skip(8192)>0) {}
+    }
+
+    static String firstPath(Process p) throws Exception {
+        try (BufferedReader in=new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            String first=in.readLine();
+            drain(in);
+            return p.waitFor()==0 && first!=null ? first.trim() : "";
         }
-        if (p.waitFor()!=0) return "";
-        return out.toString();
+    }
+
+    static boolean primaryCompiled(Process p, File apk, File file) throws Exception {
+        String path="path: "+apk, location="[location is "+file+"]";
+        boolean foundPath=false, foundLocation=false, compiled=false;
+        try (BufferedReader in=new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            int remaining=32768; // Preserve the previous trimmed-line cutoff.
+            String line;
+            while (remaining>0 && (line=in.readLine())!=null) {
+                line=line.trim();
+                remaining-=line.length()+1;
+                int secondary=line.indexOf("known secondary dex files:");
+                if (secondary<0) foundPath |= line.endsWith(path);
+                else line=line.substring(0,secondary);
+                foundLocation |= line.contains(location);
+                compiled |= line.contains("arm64: [status=speed-profile]") || line.contains("arm64: [status=speed]");
+                if (secondary>=0 || (foundPath && foundLocation && compiled)) break;
+            }
+            drain(in);
+            return p.waitFor()==0 && foundPath && foundLocation && compiled;
+        }
     }
 
     static SQLiteDatabase open() {
@@ -95,40 +112,23 @@ public final class HyperDex {
         }
         log("rollback complete");
     }
-    void watch(File dir, String target) {
-        if (!dir.isDirectory()) return;
-        FileObserver observer = new FileObserver(dir,CHANGED | FileObserver.MOVE_SELF | FileObserver.DELETE_SELF) {
-            @Override public void onEvent(int event, String name) {
-                if (name!=null && !target.equals(name)) return;
-                handler.removeCallbacks(scan);
-                handler.postDelayed(scan,250);
-            }
-        };
-        observers.add(observer);
-        observer.startWatching();
-    }
-
-    void check(String pkg) throws Exception {
-        String first=pm("path",pkg).split("\n",2)[0];
+    void check(String pkg, BufferedWriter watches) throws Exception {
+        String first=firstPath(pm("path",pkg));
         if (!first.startsWith("package:/data/app/") || !first.endsWith("/base.apk")) return;
         File apk=new File(first.substring(8));
         File dir=apk.getParentFile();
         if (!dir.getName().startsWith(pkg+"-") || !apk.isFile()) return;
-        watch(dir,"oat");
-        File oat=new File(dir,"oat");
-        watch(oat,"arm64");
-        File arch=new File(oat,"arm64");
-        watch(arch,"base.odex");
+        File arch=new File(dir,"oat/arm64");
         File file=new File(arch,"base.odex");
         long mtime=file.lastModified();
-        if (mtime<=0 || file.length()==0 || !new File(arch,"base.vdex").isFile()) {
+        boolean ready=mtime>0 && file.length()>0 && new File(arch,"base.vdex").isFile();
+        // The watcher rechecks this snapshot after installing inotify watches.
+        watches.write((ready ? mtime : 0)+" "+dir+"\n");
+        if (!ready) {
             log(pkg+" waiting for ART output");
             return;
         }
-        String art=pm("art","dump",pkg);
-        String main=art.split("known secondary dex files:",2)[0];
-        if (!main.contains("path: "+apk+"\n") || !main.contains("[location is "+file+"]")
-                || !(main.contains("arm64: [status=speed-profile]") || main.contains("arm64: [status=speed]"))) {
+        if (!primaryCompiled(pm("art","dump",pkg),apk,file)) {
             log(pkg+" skipped: check primary ART status");
             return;
         }
@@ -136,18 +136,17 @@ public final class HyperDex {
         log(pkg+" checked "+mtime);
     }
 
-    void refresh() {
-        for (FileObserver observer:observers) observer.stopWatching();
-        observers.clear();
-        watch(new File("/data/system"),"packages.list");
-        try {
+    void refresh() throws IOException {
+        Path tmp=ROOT.resolve("watches.tmp");
+        try (BufferedWriter watches=Files.newBufferedWriter(tmp)) {
             for (String line: new LinkedHashSet<>(Files.readAllLines(ROOT.resolve("packages.txt")))) {
                 String pkg=line.trim();
                 if (!pkg.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")) continue;
-                try { check(pkg); }
+                try { check(pkg,watches); }
                 catch (Exception e) { log(pkg+" "+e); }
             }
-        } catch (IOException e) { log(e.toString()); }
+        }
+        Files.move(tmp,ROOT.resolve("watches"),StandardCopyOption.ATOMIC_MOVE);
     }
 
     final File repairScript;
@@ -171,7 +170,7 @@ public final class HyperDex {
         catch (Exception e) { log("restore failed: "+e); }
     }
 
-    void onFailure(String line,long since) {
+    void onFailure(String line,long since) throws IOException {
         try {
             long now=System.currentTimeMillis()/1000;
             ArtFailure event=ArtFailure.parse(line,Math.max(since,now-60),Files.readAllLines(ROOT.resolve("packages.txt")));
@@ -180,73 +179,27 @@ public final class HyperDex {
             log(pkg+" ART wrapper permission denied");
             int result=repair(pkg,event.apk,event.fd);
             log(pkg+" repair exit="+result);
-            if (result==0) refresh();
-        } catch (Exception e) { log("repair failed: "+e); }
-    }
-
-    Process listen() throws IOException {
-        long since=System.currentTimeMillis()/1000;
-        Process reader=new ProcessBuilder("/system/bin/logcat","-b","crash","--uid=1082",
-            "-v","epoch","-T","1","-e","Failed to execute.*dex2oat64.*Permission denied",
-            "-s","DEBUG:F").start();
-        Thread t=new Thread(() -> {
-            try (BufferedReader in=new BufferedReader(new InputStreamReader(reader.getInputStream()))) {
-                String line;
-                while ((line=in.readLine())!=null) {
-                    final String event=line;
-                    handler.post(() -> onFailure(event,since));
-                }
-            } catch (IOException e) { log("crash reader: "+e); }
-        },"artd-events");
-        t.setDaemon(true);
-        t.start();
-        return reader;
-    }
-
-    void run() {
-        recover();
-        Process reader=null;
-        try { reader=listen(); }
-        catch (IOException e) { log("crash listener unavailable: "+e); }
-        FileObserver control=new FileObserver(ROOT.toFile(),FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
-            @Override public void onEvent(int event,String name) {
-                if ("request".equals(name)) {
-                    try {
-                        if (Files.readAllLines(ROOT.resolve(name)).contains("stop")) {
-                            handler.getLooper().quit();
-                            return;
-                        }
-                    } catch (IOException e) { log(e.toString()); }
-                } else if (!"packages.txt".equals(name)) return;
-                handler.removeCallbacks(scan);
-                handler.post(HyperDex.this::recover);
-                handler.post(scan);
-            }
-        };
-        control.startWatching();
-        log("watch started");
-        handler.post(scan);
-        Looper.loop();
-        control.stopWatching();
-        if (reader!=null) reader.destroy();
-        log("watch stopped");
+            if (result!=0) return;
+        } catch (Exception e) { log("repair failed: "+e); return; }
+        refresh();
     }
 
     public static void main(String[] args) throws Exception {
-        boolean undo="rollback".equals(args[0]);
-        try (RandomAccessFile lock=new RandomAccessFile(ROOT.resolve("lock").toFile(),"rw");
-             FileLock held=undo?lock.getChannel().lock():lock.getChannel().tryLock()) {
-            if (held==null) return;
-            if (undo) {
+        if ("rollback".equals(args[0])) {
+            // Wait for the native watcher and its current worker to finish.
+            try (RandomAccessFile lock=new RandomAccessFile(ROOT.resolve("lock").toFile(),"rw");
+                 FileLock held=lock.getChannel().lock()) {
                 if (Files.exists(ROOT.resolve("restore-artd"))) throw new IOException("artd restore pending");
                 rollback();
             }
-            else {
-                Looper.prepare();
-                new HyperDex(args[1]).run();
-            }
+            return;
         }
-        // FileObserver keeps a non-daemon thread alive after the loop quits.
-        if (!undo) System.exit(0);
+        HyperDex worker=new HyperDex(args[1]);
+        if ("failure".equals(args[0])) {
+            worker.onFailure(args[3],Long.parseLong(args[2]));
+        } else if ("scan".equals(args[0])) {
+            if ("recover".equals(args[2])) worker.recover();
+            worker.refresh();
+        } else throw new IllegalArgumentException(args[0]);
     }
 }

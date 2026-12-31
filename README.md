@@ -22,3 +22,19 @@ HyperDex 是一个 KernelSU 模块，用于将有效的预编译产物登记到 
 运行日志位于 `/data/adb/odex_index/service.log`。
 
 卸载前若在日志中看到 `artd restore pending`，请先点击 KernelSU 中的模块操作按钮，待确认输出 `artd restored` 后再执行卸载。
+
+## 常驻内存与构建
+
+从 1.2.0 起，原生进程 `hyperdex` 使用 inotify 等待文件变化，另有一个 `logcat` 子进程监听 ART 错误。开机、名单更新、手动检查、相关文件变化或匹配到错误时才启动 Java，任务完成后退出。短时间连续发生的编译文件事件会合并，默认等待 250 毫秒。
+
+在 Root shell 中执行以下命令可查看监听进程及其直接子进程的内存。建议分别在开机扫描结束后和手动检查期间采样，比较相同场景下的 PSS 合计。
+
+```sh
+pid=$(pidof hyperdex) || exit 1
+for p in "$pid" $(cat /proc/$pid/task/$pid/children); do
+    cat /proc/$p/comm
+    grep -E '^(Rss|Pss):' /proc/$p/smaps_rollup
+done
+```
+
+Windows 构建需要 JDK 11 或更高版本、Android SDK（见 `build.ps1`）、Python 3 和 Zig 0.13.0。执行 `./build.ps1` 生成模块 ZIP。安装脚本按内核架构选择 aarch64 或 x86_64 监听器，编译索引仍仅处理 arm64 产物。Linux 上运行 `python3 tests/watch.py` 可用模拟系统命令测试监听器。
